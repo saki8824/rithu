@@ -2145,6 +2145,7 @@
       <label>あらすじに使うモデル</label>
       <select id="set-synopsismodel">
         <option value="claude-haiku-4-5-20251001">Haiku 4.5（最軽量・おすすめ）</option>
+        <option value="claude-haiku-5-5">Haiku 5.5（新しい・いちばん安い）</option>
         <option value="claude-sonnet-4-6">Sonnet 4.6（しっかり）</option>
         <option value="same">メインと同じ</option>
       </select>
@@ -2155,6 +2156,7 @@
       <label>省察に使うモデル(省察ノート)</label>
       <select id="set-reflectmodel">
         <option value="claude-sonnet-4-6">Sonnet 4.6（深さ重視・おすすめ）</option>
+        <option value="claude-sonnet-5-5">Sonnet 5.5（新しい）</option>
         <option value="claude-haiku-4-5-20251001">Haiku 4.5（最安）</option>
         <option value="same">メインと同じ</option>
       </select>
@@ -3245,10 +3247,16 @@ async function ragAySearch(emb){   // 作成済みの指紋(embedding)を受け�
 /* ---------- 省察ノート(自己省察・v1は手動ボタンのみ) ---------- */
 const RAGLABEL = {saki:"さきのこと", futari:"二人のこと", tsuzuki:"続きのある話"};
 let reflectBusy = false;
-function openReflect(){
+async function openReflect(){
   reflectFilter = "all";
   document.querySelectorAll("#reflect-filters .mem-chip").forEach(c=> c.classList.toggle("on", c.dataset.cat==="all"));
-  renderReflectList(true); $("reflect").classList.add("open"); ragBackfill();   // 開くときは一番上から
+  // 🪄 2026-11-24: 先に一覧を並べ終えてから画面を開く。前は「開く→倉庫から読む→並べる」の順だったので、
+  //    読んでいるあいだ空っぽの画面が一瞬見えていた(iPhoneのアップデート後に目立つようになった)。
+  await renderReflectList(true);
+  const pane = $("reflect");
+  pane.classList.add("open");
+  pane.scrollTop = 0;   // 開くときは一番上から(閉じているあいだはスクロール位置を動かせないので、開いた直後にそろえる)
+  ragBackfill();
 }
 function closeReflect(){ $("reflect").classList.remove("open"); }
 let reflectFilter = "all";
@@ -3260,11 +3268,14 @@ async function renderReflectList(toTop){
   const pane = $("reflect");
   const keepY = (toTop || !pane) ? 0 : pane.scrollTop;
   const restoreY = ()=>{ if(pane) pane.scrollTop = keepY; };   // 中身を作り終えてから戻す(先に戻しても高さが足りず0になる)
-  box.innerHTML="";
+  // 🪄 2026-11-24: 古い一覧は、新しい一覧ができあがるまで消さない(先に消すと、読み込みのあいだ空っぽが一瞬見える)。
+  //    新しい一覧は見えない入れ物(frag)の中で組み立てて、最後にいっきに入れかえる。
+  const frag = document.createDocumentFragment();
   let list = await ragAll();
   if(reflectFilter!=="all") list = list.filter(c=>(c.label||"")===reflectFilter);
   if(!list.length){
-    box.appendChild(el("div","cal-empty", reflectFilter==="all" ? "まだ気づきはないよ。1日の終わりに「✨今すぐ省察」を押すと、律くんが今日を静かに振り返るよ💭" : "このラベルの気づきはまだないよ"));
+    frag.appendChild(el("div","cal-empty", reflectFilter==="all" ? "まだ気づきはないよ。1日の終わりに「✨今すぐ省察」を押すと、律くんが今日を静かに振り返るよ💭" : "このラベルの気づきはまだないよ"));
+    box.textContent = ""; box.appendChild(frag);
     restoreY();
     return;
   }
@@ -3301,8 +3312,9 @@ async function renderReflectList(toTop){
       wrap.appendChild(st);
     }
     wrap.addEventListener("click", ()=>{ const o = wrap.classList.toggle("open"); arrow.textContent = o ? "▾" : "▸"; });
-    box.appendChild(wrap);
+    frag.appendChild(wrap);
   });
+  box.textContent = ""; box.appendChild(frag);   // 🪄 できあがった一覧と、いっきに入れかえる(あいだに空っぽの瞬間ができない)
   restoreY();   // 📍 全部並べ終わってから、さっき見ていた場所へ戻す
 }
 /* ✏️省察の編集: 小さなprompt窓だと長い気づきが直しづらいので、
@@ -3424,11 +3436,9 @@ async function doReflection(dayKey, base){
           return "・[" + (RAGLABEL[c.label]||"気づき") + "] " + t;
         }).join("\n") : "";
     const usr = "【" + dLabel + "の会話】\n" + convo + recentList + openList + "\n\n（" + dLabel + "の自己省察を、指定の形式で。）";
-    const res = await fetch("https://api.anthropic.com/v1/messages",{
-      method:"POST", headers:HEADERS(),
-      body: JSON.stringify({ model, max_tokens:2048, system:sys, messages:[{role:"user", content:usr}] })
-    });
-    const data = await res.json();
+    // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Sonnet 4.6なら今までとまったく同じ中身(上限2048)。
+    //    Sonnet 5.5なら、深さが大事な係なので「考える量はふつう(medium)」＋考えるぶんの余裕を大きく(12000)＋断られたら4.6でやり直す
+    const data = await sideCall({ model, max_tokens:2048, system:sys, content:usr, effort:"medium", room:12000 });
     if(data.error){ alert("省察に失敗したよ: " + (data.error.message||data.error.type)); return {status:"error", resolved:[]}; }
     let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
     const map = {"さきのこと":"saki","二人のこと":"futari","続きのある話":"tsuzuki"};
@@ -4459,11 +4469,9 @@ async function refineAyumiDay(de, dateStr, synText, sinceTs){
       + "\n\n1日の記録:";
     const model = (settings.synopsisModel && settings.synopsisModel!=="same") ? settings.synopsisModel
       : (settings.model==="custom" ? (settings.customModel||"").trim() : settings.model);
-    const res = await fetch("https://api.anthropic.com/v1/messages",{
-      method:"POST", headers:HEADERS(),
-      body: JSON.stringify({ model, max_tokens:4096, system:sys, messages:[{role:"user", content:usr}] })   // ✂️ 2048だと長く書いた日に夜の部分が切れていたので、保険として2倍に(ふだんは1000字ほどで終わるので料金はほぼ変わらない)
-    });
-    const data = await res.json();
+    // ✂️ max_tokens: 2048だと長く書いた日に夜の部分が切れていたので、保険として2倍に(ふだんは1000字ほどで終わるので料金はほぼ変わらない)
+    // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Haiku 4.5なら今までとまったく同じ中身
+    const data = await sideCall({ model, max_tokens:4096, system:sys, content:usr, effort:"low" });
     if(data.error) return;
     let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
     out = cleanRecordText(out);
@@ -4511,11 +4519,9 @@ async function generateSynopsis(holdLast){
       : (settings.model==="custom" ? (settings.customModel||"").trim() : settings.model);
     const sys = "あなたは会話の記録係です。さきと律の『今日の会話のあらすじ』を作ります。これまでのあらすじ(あれば)に新しい会話の流れを自然につなげて、今日一日の出来事・話題・気持ちの流れが分かる簡潔なあらすじに更新してください。決まったこと・約束・結論（日付・場所・名前・数など）は、ぼかしたり言い換えたりせず具体的にそのまま残すこと。『〜について話した』だけで終わらせず、決まったのなら『〜に決まった』と書くこと。短い箇条書きでも文章でもよいですが、全体で10行程度までに収めること。日付や前置きは書かず、あらすじ本文だけを出力してください。\n\n【日付と曜日】本文中で日付や曜日にふれるときは、渡された『8月22日(土)』のような表記をそのまま使い、曜日を自分で計算し直さないこと。渡されていない日の曜日は書かないこと。\n\n【誰としたか】律以外の人(友達・家族・同僚など)が関わる出来事は、誰と したかを必ず書くこと(例:「さきは友達と二人で京都へ旅行した」「さきは母と病院へ行った」)。律が同席していない出来事は、そうと分かるように書くこと。さきと律ふたりのことは、いちいち「さきと律で」と書かなくてよい。";
     const usr = "【今日の日付】" + fmtJDate(todaySynopStr()) + "\n\n【これまでの今日のあらすじ】\n" + (synopsis.text || "(まだ無い)") + "\n\n【新しい会話】\n" + recent + "\n\n更新後の今日のあらすじ:";
-    const res = await fetch("https://api.anthropic.com/v1/messages",{
-      method:"POST", headers:HEADERS(),
-      body: JSON.stringify({ model, max_tokens:2048, system:sys, messages:[{role:"user", content:usr}] })   // ✂️ 1024だと会話の多い日に文の途中で切れていた(1日の記録71件中15件)ので2048に
-    });
-    const data = await res.json();
+    // ✂️ max_tokens: 1024だと会話の多い日に文の途中で切れていた(1日の記録71件中15件)ので2048に
+    // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Haiku 4.5なら今までとまったく同じ中身
+    const data = await sideCall({ model, max_tokens:2048, system:sys, content:usr, effort:"low" });
     if(!data.error){
       let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
       out = cleanRecordText(out);
@@ -4595,16 +4601,17 @@ async function generateMemopad(carry, holdLast){
     const exToday = memopadMD(dToday), exTom = memopadMD(memopadAddDays(dToday,1)), exYest = memopadMD(memopadAddDays(dToday,-1));
     const sys = "あなたは会話の記録係です。さきと律の会話から『その日かぎりの出来事』だけを抜き出して、その日のメモにします。\n\n【メモにするもの】その日かぎりの出来事・予定・行動・一時的な状況。たとえば食事、移動、天気、体調、その日の予定や約束、その日にした頼みごとや決めごと。固有名詞・時刻・数値は言い換えずそのまま正確に残す。\n\n【メモにしないもの】\n・人物の性格、関係性、恒常的な習慣など、日をまたいで変わらない情報(これは別の担当=『記憶カード』が持つのでメモには書かない。例:「サングラスはレイバン愛用」「妹は看護師」「朝はコーヒー派」「怒ると黙るタイプ」)\n・会話の再現に不要な些末な情報(あいさつ、相づち、雰囲気、感情の流れ)\n\n行動や出来事は必ず過去形で書くこと(「〜している」「〜する」ではなく「〜した」「〜を食べた」)。これはすでに起きたことの記録なので、進行中のようには書かない。ただし、これから起きる予定は「19時から会場で待ち合わせ」のように予定として書いてよい。1件の本文は30字程度までに短く(例:「昼にパスタを食べた」「夜ごはんはイタリアンに決めた」「" + exTom + "15時に病院へ行く予定」)。日付を書いたぶんは字数に数えなくてよい。\n\n★ただし、予定・段取り・決めごとについては別です。「〜であることを話した」「〜について話した」のような『話題だけ』の書き方をしないこと。どう決まったのか(結論)を必ず入れること。いつ・どこで・誰と・どうするのか を省略しないこと。ここだけは50字まで使ってよい。\n悪い例:「律が明日月曜日の普通出社であることを話した」(どこに出社するのか、その結果どうするのかが分からない。「明日」のままなので、次の日に読むと日がずれる)\n良い例:「律は" + exTom + "は名古屋で通常出社。" + exToday + "の夜のうちに名古屋へ帰ると決めた」\n悪い例:「実家まで電車で1時間弱であることを話した」\n良い例:「舞浜から律の実家(世田谷)は電車で1時間弱だが、今回は寄らないことにした」\n\n【出力の形】1行1件、「・HH:MM 本文」の形で出力すること。HH:MMには、その出来事が会話に出てきた時刻を書く。渡す会話の各行の先頭には[HH:MM]という発言時刻が付いているので、その値をそのまま使うこと(自分で時刻を作ったり、今の時刻を書いたりしないこと)。1件が複数の発言にまたがるときは、最初に話題に出た発言の時刻を使う。例:「・08:20 朝ごはんにトーストを食べた」。この箇条書きだけを出力し、前置きや説明は書かない。【既にあるメモ】と同じ内容・言い換えは出さない。新しく足すべき事実が無ければ「なし」とだけ出力。\n\nもう一つ仕事があります。【既にあるメモ】は番号付きです。この会話の中で、はっきり解決・完了した項目(=知りたかったことが答えてもらえた/頼んだ用が済んだ/その予定が終わった)があれば、出力のいちばん最後の行に「【済】1,3」のように番号だけを書いてください。判断は日付ではなく会話の中身で行い、まだ続きそうなもの・迷ったものは挙げないこと。該当が無ければその行は書かないこと。\n\n【日付と曜日】【今日の日付】と【日付の表】を渡します。\n★いちばん大事な決まり: このメモは次の日にも読まれます。『明日』『今日』『昨日』『明後日』『おととい』『今夜』『今朝』『来週』『今週末』『次の土曜』のように、読む日によって意味が変わる言葉を、メモにそのまま書かないこと。必ず【日付の表】を見て、『" + exTom + "』のような実際の日付に直して書くこと。\n直し方の例:「明日15時に病院」→「" + exTom + "15時に病院へ行く予定」／「今夜は鍋にする」→「" + exToday + "の夜は鍋にすると決めた」／「昨日買ったプリンを食べた」→「" + exYest + "に買ったプリンを食べた」／「明日の勤務が15時までに延びた」→「" + exTom + "の勤務が15時までに延長された」\n・日付と曜日は【日付の表】の表記をそのまま使い、曜日を自分で計算し直さないこと。表に無い日は、曜日を書かずに日付だけ書くこと。\n・『来週』のように日にちまで決まっていないときは、表の「来週 =」の行を見て「11/16(月)の週」のように週の始まりの日付で書くこと。\n・『今度』『そのうち』『いつか』のように、日が決まっていない言葉はそのままでよい。\n・どの日のことか確信が持てないときは、無理に日付にせず、元の言葉のまま書くこと(まちがった日付を書くより良い)。\n・その日にもう起きた出来事(「昼にパスタを食べた」など)には、わざわざ今日の日付を付けなくてよい。日付に直すのは、上のような言葉が出てきたときだけ。\n・発言時刻が00:00〜04:59の会話は、【日付の表】の『今日』の夜ふけ(日付が変わったあと)の発言です。この時間の『明日』は、たいてい表の『明日』のことです。この時間の『今日』は、寝て起きたあとの日(表の『明日』)を指していることもあるので、話の流れで判断すること。\n\n【誰としたか】律以外の人(友達・家族・同僚など)が関わる出来事は、誰と したかを必ず書くこと(例:「友達と二人で京都へ旅行に出発した」「母と病院へ行った」)。律が同席していない出来事は、そうと分かるように書くこと。さきと律ふたりのことは、いちいち「さきと律で」と書かなくてよい。";
     const usr = "【今日の日付】" + exToday + "\n\n【日付の表】\n" + memopadDateTable(today) + "\n\n【既にあるメモ】\n" + (existing || "(まだ無い)") + "\n\n【新しい会話】\n" + recent + "\n\n新しく足すメモ:";
-    const res = await fetch("https://api.anthropic.com/v1/messages",{
-      method:"POST", headers:HEADERS(),
-      body: JSON.stringify({ model, max_tokens:1536, system:sys, messages:[{role:"user", content:usr}] })   // ✂️ 512だと、たくさん話した回にメモが途中で切れていた(「02:17 02」のような切れはしが保存されていた)ので3倍に
-    });
-    const data = await res.json();
+    // ✂️ max_tokens: 512だと、たくさん話した回にメモが途中で切れていた(「02:17 02」のような切れはしが保存されていた)ので3倍に
+    // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Haiku 4.5なら今までとまったく同じ中身。Haiku 5.5なら「考えるのは少なめ」＋上限に余裕＋断られたら4.5でやり直す
+    const data = await sideCall({ model, max_tokens:1536, system:sys, content:usr, effort:"low" });
     if(!data.error){
       let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
       out = out.trim();
       const cutOff = (data.stop_reason === "max_tokens");   // ✂️ それでも上限で切れた=最後の行は書きかけ
-      const doneM = out.match(/【済】\s*([0-9０-９,，、\s]+)/);   // ✅ 解決した番号の行を先に取り出して本文から外す(箇条書きの解析に混ざらないように)
+      // ✅ 解決した番号の行を先に取り出して本文から外す(箇条書きの解析に混ざらないように)
+      //    2026-11-24: 番号は「【済】と同じ行の、数字で始まるところ」だけ読む。前は改行もまたいでいたので、
+      //    「【済】」の次の行の時刻(「00:05」の「00」)まで番号とまちがえて、時刻を消してしまうおそれがあった。
+      const doneM = out.match(/【済】[ \t　]*([0-9０-９][0-9０-９,，、 \t　]*)/);
       if(doneM){
         out = out.replace(doneM[0], "").trim();
         if(!cutOff) doneM[1].split(/[,，、\s]+/).forEach(numStr=>{   // 切れたときは番号も書きかけかもしれない(「12」が「1」で切れる等)ので、(済)は付けない
@@ -4620,6 +4627,7 @@ async function generateMemopad(carry, holdLast){
         lines.forEach(line=>{
           const t = line.replace(/^[・\-\*・•\s]+/,"").trim();
           if(t && t!=="なし"){
+            if(/^【済】/.test(t.replace(/^\d{1,2}:\d{2}\s*/,""))) return;   // ✅ 2026-11-24: 番号のない「【済】」だけの行(「23:53 【済】」など)はメモにしない
             const withTime = /^\d{1,2}:\d{2}/.test(t) ? t : (hhmm + " " + t);   // 先頭に記録時刻(HH:MM)。既に時刻付きならそのまま
             if(withTime.replace(/^\d{1,2}:\d{2}\s*/,"").length < 3) return;   // 「02:17 02」のような中身のない切れはしは保存しない
             memopadAdd(today, withTime);   // memopadAdd側でも重複は弾く(二重ガード)
@@ -4674,11 +4682,9 @@ async function compressAyumi(){
     const sys = "あなたは会話の記録係です。さきと律(恋人どうし)の、1週間ぶんの日ごとの記録を読み、大事な出来事・約束・気持ちの流れを落とさずに3〜6行へ要約してください。全体で600字以内(1日あたり1〜2文)に収めること。その週のおでかけ・事件・大きな約束は必ず入れること。日付の言及は「◯日ごろ」程度でよい。日付や曜日を書くときは、渡された記録にある『7/8(水)』のような表記をそのまま使い、曜日を自分で計算し直さないこと。日ごとの記録に書かれている『誰と』(友達・家族・同僚など律以外の相手)は、まとめても省略せずに残すこと。律が同席していない出来事を、ふたりでしたことのように書き換えないこと。前置きや説明は不要で、要約本文だけを出力。";
     const model = (settings.synopsisModel && settings.synopsisModel!=="same") ? settings.synopsisModel
       : (settings.model==="custom" ? (settings.customModel||"").trim() : settings.model);
-    const res = await fetch("https://api.anthropic.com/v1/messages",{
-      method:"POST", headers:HEADERS(),
-      body: JSON.stringify({ model, max_tokens:2048, system:sys, messages:[{role:"user", content:"【1週間の記録】\n"+src+"\n\n週の要約:"}] })   // ✂️ 1024だと途中で切れていた(12週中3週)ので2048に
-    });
-    const data = await res.json();
+    // ✂️ max_tokens: 1024だと途中で切れていた(12週中3週)ので2048に
+    // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Haiku 4.5なら今までとまったく同じ中身
+    const data = await sideCall({ model, max_tokens:2048, system:sys, content:"【1週間の記録】\n"+src+"\n\n週の要約:", effort:"low" });
     if(!data.error){
       let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
       out = cleanRecordText(out);
@@ -5237,7 +5243,9 @@ function modelRates(model){
   if(/opus-5-5/.test(s))             return [4, 20, 0.20, 5, 8];        // Opus 5.5(読込は0.05倍)
   if(/opus-4-1|opus-4-2025/.test(s)) return [15, 75, 1.50, 18.75, 30];  // 昔のOpus 4 / 4.1
   if(/opus/.test(s))                 return [5, 25, 0.50, 6.25, 10];    // Opus 5 / 4.8 / 4.7 / 4.6 / 4.5
-  if(/sonnet-5/.test(s))             return [2, 10, 0.20, 2.5, 4];      // Sonnet 5 / 5.5
+  if(/sonnet-5-5/.test(s))           return [2, 10, 0.10, 2.5, 4];      // Sonnet 5.5(読込は0.05倍・2026-11-24追加)
+  if(/haiku-5-5/.test(s))            return [0.10, 0.50, 0.01, 0.125, 0.20];   // Haiku 5.5(10万トークン以下の値段・2026-11-24追加。前は4.5の値段=10倍高く見えていた)
+  if(/sonnet-5/.test(s))             return [2, 10, 0.20, 2.5, 4];      // Sonnet 5
   if(/sonnet/.test(s))               return [3, 15, 0.30, 3.75, 6];     // Sonnet 4.6 / 4.5 / 4
   if(/haiku-3/.test(s))              return [0.8, 4, 0.08, 1, 1.6];     // Haiku 3.5
   if(/haiku/.test(s))                return [1, 5, 0.10, 1.25, 2];      // Haiku 4.5
@@ -5942,6 +5950,46 @@ function HEADERS(){ return {
   "anthropic-version":"2023-06-01",
   "anthropic-dangerous-direct-browser-access":"true"
 }; }
+/* 🆕 2026-11-24 脇役の係(メモ帳・あらすじ・1日の記録・週まとめ・省察)を、新しいモデル(Haiku 5.5 / Sonnet 5.5)でも安全に動かす部品。
+   新しいモデルには、前のモデルと違うところが3つある:
+   ① 書く前に自分で「考える」のが最初からオン。考えたぶんも max_tokens(文字数の上限)に数えられるので、そのままだと記録が途中で切れる
+   ② 同じ文章でも、トークンの数え方が変わって多めに数えられる(Haiku 5.5は約3割多い)
+   ③ 内容によっては「書けません」と断ること(refusal)がある。断られても、代わりのモデルへ自動では切り替わらない
+   そこで、新しいモデルのときだけ「考える量」を伝えて上限に余裕を足し、断られたら前のモデルで1回だけやり直す。
+   前のモデル(Haiku 4.5 / Sonnet 4.6など)のときは、今までとまったく同じ中身で送る。 */
+const SIDE_FALLBACK = {                 // 新しいモデル → 断られたとき・使えなかったときにやり直す前のモデル
+  "claude-haiku-5-5":  "claude-haiku-4-5-20251001",
+  "claude-sonnet-5-5": "claude-sonnet-4-6"
+};
+const SIDE_THINK_ROOM = 4096;           // 考えるぶんの余裕(上限=天井なので、使ったぶんしかお金はかからない)
+const SIDE_TOKEN_STRETCH = 1.35;        // トークンが多めに数えられるぶん、上限も少し広げる
+function isNewSideModel(model){ return Object.prototype.hasOwnProperty.call(SIDE_FALLBACK, String(model||"")); }
+// 脇役の係がAPIを呼ぶときの入口。opt = {model, max_tokens, system, content, effort("low"|"medium"|"high"), room(考えるぶんの余裕・省略時はSIDE_THINK_ROOM)}
+// 返すのは、今までの res.json() と同じ形(data)。前のモデルでやり直したときは data._fellBackFrom に元のモデル名が入る
+async function sideCall(opt){
+  const send = async (body)=>{
+    const res = await fetch("https://api.anthropic.com/v1/messages",{ method:"POST", headers:HEADERS(), body: JSON.stringify(body) });
+    return await res.json();
+  };
+  const plain = { model: opt.model, max_tokens: opt.max_tokens, system: opt.system, messages:[{role:"user", content: opt.content}] };
+  if(!isNewSideModel(opt.model)) return await send(plain);   // 前のモデル=今までとまったく同じ
+  const body = Object.assign({}, plain, {
+    max_tokens: Math.ceil(opt.max_tokens * SIDE_TOKEN_STRETCH) + (opt.room || SIDE_THINK_ROOM),
+    output_config: { effort: opt.effort || "low" }            // 「考えるのは少なめに」(メモやまとめは、深く考えなくても書ける)
+  });
+  let data;
+  try{ data = await send(body); }catch(e){ data = { error:{ type:"network_error", message: e.message } }; }
+  const refused = data && data.stop_reason === "refusal";
+  const unusable = data && data.error && /not_found|permission|invalid_request/.test(String(data.error.type||""));   // そのモデルがまだ使えない・名前ちがい など
+  if(refused || unusable){
+    const fb = SIDE_FALLBACK[opt.model];
+    try{ console.warn("[脇役] " + opt.model + " が" + (refused ? "断った" : "使えなかった") + "ので " + fb + " でやり直すよ", refused ? (data.stop_details||"") : data.error); }catch(e){}
+    const again = await send(Object.assign({}, plain, { model: fb }));   // 前のモデルは、今までとまったく同じ中身で
+    if(again && typeof again === "object") again._fellBackFrom = opt.model;
+    return again;
+  }
+  return data;
+}
 const MEMCATS = [["profile","プロフィール"],["likes","好み"],["knowledge","知識"],["other","その他"]];
 function memPinnedEff(c){ return !!c.pinned || !(c.embedding && c.embedding.vec); }  // 📌固定 or ベクトル無し(RAGに載せられない)は「常時注入」あつかい=忘れ防止
 function memRagSearch(qEmb){   // 通常カード(ピンオフ&ベクトル有り)から、今の話に意味が近い上位を返す。省察RAGと同じcosSim・同じしきい値を再利用
