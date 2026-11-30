@@ -2184,7 +2184,7 @@
       </div>
       <div class="hint" id="backup-last" style="margin-top:7px"></div>
       <input type="file" id="import-file" accept="application/json,.json" hidden>
-      <div class="hint" style="margin-top:7px">※このファイルにはAPIキーも含まれるよ。人には送らず、自分のiCloud等にそっと保存してね(万一漏れても料金は上限3000円で止まるけど、念のため)。</div>
+      <div class="hint" style="margin-top:7px">🔑 2026年12月から、このファイルにはAPIキーを入れないようにしたよ。復元しても、今この端末に入っているキーはそのまま残るよ(新しいスマホで復元したときは、設定でキーを入れ直してね)。ただし会話や記憶がまるごと入っているので、人には送らず、自分のiCloud等にそっと保存してね。<br>※それより前に書き出したファイルには、キーが入ったままだよ。</div>
     </div>
 
     <div class="field">
@@ -2256,12 +2256,16 @@
     <div class="field">
       <label>APIキー(この端末のブラウザにだけ保存されます)</label>
       <input type="password" id="set-key" placeholder="sk-ant-…" autocomplete="off">
-      <div class="hint">キーは誰にも送らないこと。Anthropicコンソールで月の利用上限(Spend limit)を設定しておくと安心。<b>空のまま保存してもキーは消えないよ</b>(消したいときだけ「-」を入れて保存)。</div>
+      <div class="hint">キーは誰にも送らないこと。Anthropicコンソールで月の利用上限(Spend limit)を設定しておくと安心。<b>空のまま保存してもキーは消えないよ</b>(消したいときは下の🗑ボタン。「-」を入れて保存でも消せるよ)。</div>
+      <div class="hint" id="key-state" style="margin-top:6px"></div>
+      <button class="btn ghost danger" id="del-key" type="button" style="margin-top:8px">🗑 Claudeのキーを消す</button>
     </div>
     <div class="field">
       <label>Google APIキー(気づきのベクトル用・この端末にだけ保存)</label>
       <input type="password" id="set-gkey" placeholder="AIza…" autocomplete="off">
-      <div class="hint">省察ノートの気づきを「意味で思い出せる」ようにするためのキーだよ(接続テストで使ったやつ)。空っぽでも省察自体はできる(検索の準備だけお休みになる)。料金はほぼ0円。<b>空のまま保存してもキーは消えないよ</b>(消したいときだけ「-」を入れて保存)。</div>
+      <div class="hint">省察ノートの気づきを「意味で思い出せる」ようにするためのキーだよ(接続テストで使ったやつ)。空っぽでも省察自体はできる(検索の準備だけお休みになる)。料金はほぼ0円。<b>空のまま保存してもキーは消えないよ</b>(消したいときは下の🗑ボタン。「-」を入れて保存でも消せるよ)。</div>
+      <div class="hint" id="gkey-state" style="margin-top:6px"></div>
+      <button class="btn ghost danger" id="del-gkey" type="button" style="margin-top:8px">🗑 Googleのキーを消す</button>
     </div>
     <div class="field">
       <label>モデル</label>
@@ -3923,11 +3927,19 @@ function addMessageToMemory(text){
 
 /* ---------- バックアップ(書き出し/復元) ---------- */
 async function exportBackup(){
-  const out = { _app:"ritsu", _ver:2, _ts:Date.now(), data:{} };
+  const out = { _app:"ritsu", _ver:2, _ts:Date.now(), data:{}, _keys:"none" };   // _keys:"none" = このファイルにはAPIキーを入れていない印(2026-12-01〜)
   try{
     for(let i=0;i<localStorage.length;i++){
       const k = localStorage.key(i);
-      if(k && k.indexOf("ritsu-")===0){ out.data[k] = localStorage.getItem(k); }
+      if(k && k.indexOf("ritsu-")===0){
+        let v = localStorage.getItem(k);
+        // 🔑 2026-12-01: 設定の中のAPIキー(Claude・Google)はバックアップに入れない(ファイルを見られてもキーは漏れない)。
+        //    記憶カードなど、設定のほかの中身はそのまま入れる。
+        if(k === "ritsu-settings"){
+          try{ const s = JSON.parse(v); s.key = ""; s.googleKey = ""; v = JSON.stringify(s); }catch(e){ /* 読めないときはそのまま(記憶カードを落とさないため) */ }
+        }
+        out.data[k] = v;
+      }
     }
   }catch(e){}
   try{
@@ -3978,12 +3990,24 @@ function importBackup(file){
     try{ obj = JSON.parse(r.result); }catch(e){ alert("ファイルを読み込めなかったよ。バックアップファイルか確認してね"); return; }
     if(!obj || obj._app!=="ritsu" || !obj.data || typeof obj.data!=="object"){ alert("これは律くんアプリのバックアップファイルじゃないみたい"); return; }
     const when = obj._ts ? new Date(obj._ts).toLocaleString() : "不明";
-    if(!confirm("このバックアップ("+when+")で今のデータを置き換える?\n\n※今の記憶・日記・チャット・設定は上書きされるよ。")) return;
+    if(!confirm("このバックアップ("+when+")で今のデータを置き換える?\n\n※今の記憶・日記・チャット・設定は上書きされるよ。\n※APIキーは、今この端末に入っているものがそのまま残るよ。")) return;
     try{
+      // 🔑 2026-12-01: 今この端末に入っているAPIキーを先に控えておく(新しいバックアップにはキーが入っていないので、
+      //    そのまま置き換えるとキーが消えてしまう)。今のキーがあればそれを優先し、無いときだけバックアップのキー(古いファイル)を使う。
+      const keepKey = settings.key || "", keepGKey = settings.googleKey || "";
       const rm = [];
       for(let i=0;i<localStorage.length;i++){ const k=localStorage.key(i); if(k && k.indexOf("ritsu-")===0) rm.push(k); }
       rm.forEach(k=> localStorage.removeItem(k));
       Object.keys(obj.data).forEach(k=>{ if(k.indexOf("ritsu-")===0) localStorage.setItem(k, obj.data[k]); });
+      let keyAfter = "";
+      try{
+        const sRaw = localStorage.getItem("ritsu-settings");
+        const s = sRaw ? JSON.parse(sRaw) : {};
+        if(keepKey) s.key = keepKey;
+        if(keepGKey) s.googleKey = keepGKey;
+        keyAfter = s.key || "";
+        if(sRaw || keepKey || keepGKey) localStorage.setItem("ritsu-settings", JSON.stringify(s));
+      }catch(e){}
       if(Array.isArray(obj.insights)){
         // 気づき入りバックアップ → 倉庫を置き換え。ベクトルは空で戻す(省察ノートを開くと自動で作り直る)
         await ragClear();
@@ -4007,7 +4031,7 @@ function importBackup(file){
       // 古い形式のバックアップでも大丈夫: チャットはobj.data(旧箱)から復元され、起動時に大倉庫へ自動お引っ越しされる
       // 復元できた=そのバックアップファイルが手元にある、なので「最後のバックアップ」も今にしておく
       store.set("ritsu-backup-ts", String(Date.now()));
-      alert("復元したよ！アプリを読み込み直すね🌷");
+      alert("復元したよ！アプリを読み込み直すね🌷" + (keyAfter ? "" : "\n\n🔑 APIキーが入っていないので、読み込み直したら設定でキーを入れてね"));
       location.reload();
     }catch(e){ alert("復元中にエラーが出たよ: "+(e.message||e)); }
   };
@@ -6253,9 +6277,17 @@ function extractMemories(text){
   return {text: cleaned || "……", remembered};
 }
 /* ---------- settings ---------- */
+/* 🔑 2026-12-01: キーが今入っているかを、ひと目で分かるように表示する(末尾4文字だけ見せる)。
+   前は欄に●●●が並ぶだけで、「消えたのか・残っているのか」が分からなかった。 */
+function renderKeyState(){
+  const show = (id, k)=>{ const b = $(id); if(b) b.textContent = k ? "🔑 保存されています（末尾 …" + String(k).slice(-4) + "）" : "🔑 まだ入っていないよ"; };
+  show("key-state", settings.key);
+  show("gkey-state", settings.googleKey);
+}
 function openSettings(){
   $("set-key").value = settings.key;
   $("set-gkey").value = settings.googleKey;
+  renderKeyState();
   $("set-model").value = settings.model;
   $("set-model-custom").value = settings.customModel;
   $("set-think").checked = settings.think;
@@ -6460,6 +6492,7 @@ $("save-settings").addEventListener("click", ()=>{
     else { alert("PINは4桁の数字で入れてね"); return; }
   }
   store.set("ritsu-settings", JSON.stringify(settings));
+  renderKeyState();
   $("settings").classList.remove("open");
   applyFontScale(settings.fontScale);
   applyTheme();
@@ -6467,6 +6500,19 @@ $("save-settings").addEventListener("click", ()=>{
   armIdle();
   scheduleProactive();
 });
+// 🗑 2026-12-01: キーを消すボタン。空っぽで保存しても消えない(9/14の消失対策)ので、本当に消したいときはここで。
+//    確認してから、その場で保存する(このあと保存ボタンを押しても、欄が空なので消えたまま)。
+function deleteKeyWithConfirm(field, inputId, name, effect){
+  if(!settings[field]){ alert(name + "のキーは、もう入っていないよ"); return; }
+  if(!confirm(name + "のキーを消す？\n\n" + effect + "\nもう一度使うときは、キーを入れ直してね。")) return;
+  settings[field] = "";
+  $(inputId).value = "";
+  store.set("ritsu-settings", JSON.stringify(settings));
+  renderKeyState();
+  alert(name + "のキーを消したよ🗑");
+}
+$("del-key").addEventListener("click", ()=> deleteKeyWithConfirm("key", "set-key", "Claude", "消すと、律くんとお話しできなくなるよ(メモ帳・あらすじ・省察も止まる)。"));
+$("del-gkey").addEventListener("click", ()=> deleteKeyWithConfirm("googleKey", "set-gkey", "Google", "消すと、昔の気づきや記録を「意味で思い出す」力がお休みになるよ。"));
 $("cycle-today").addEventListener("click", ()=>{ $("set-cycle-start").value = ymd(new Date()); });
 $("remove-pin").addEventListener("click", ()=>{
   if(confirm("PINロックを解除する?")){
