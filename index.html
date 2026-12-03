@@ -3443,8 +3443,24 @@ async function doReflection(dayKey, base){
     // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Sonnet 4.6なら今までとまったく同じ中身(上限2048)。
     //    Sonnet 5.5なら、深さが大事な係なので「考える量はふつう(medium)」＋考えるぶんの余裕を大きく(12000)＋断られたら4.6でやり直す
     const data = await sideCall({ model, max_tokens:2048, system:sys, content:usr, effort:"medium", room:12000 });
-    if(data.error){ alert("省察に失敗したよ: " + (data.error.message||data.error.type)); return {status:"error", resolved:[]}; }
+    // 🛡️ 2026-12-04 見張り番: 断られた・空っぽ・断り文のときは、前は「書き留めるほどのことが無かったみたい」とまちがって伝え、
+    //    その日を「済み」にしていた(=あとで振り返り直せなかった)。いまは理由を伝えて、「済み」にしない(status "error")
+    const fellModel = (data && data._fellBackFrom) ? data._fellBackFrom + "→" + data.model : model;
+    const problem = sideReplyProblem(data, "reflect");
+    if(problem){
+      sideFailNote("reflect", problem, fellModel);
+      if(data && data.error) alert("省察に失敗したよ: " + (data.error.message||data.error.type));
+      else alert("律くんが今回はうまく振り返れなかったよ（理由: " + problem + "）。\nこの日はまだ「済み」にしないので、あとでもう一度ためしてみてね🌙");
+      return {status:"error", resolved:[]};
+    }
     let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
+    // 🛡️ 【さきのこと】などの印も、「(なし)」も、【解決した話題】も無い返事は、省察の形になっていない → 同じく「済み」にしない
+    if(!/【(さきのこと|二人のこと|続きのある話|解決した話題)】/.test(out) && !/なし/.test(out)){
+      sideFailNote("reflect", "省察の形じゃなかった", fellModel);
+      alert("律くんが今回はうまく振り返れなかったよ（理由: 省察の形じゃなかった）。\nこの日はまだ「済み」にしないので、あとでもう一度ためしてみてね🌙");
+      return {status:"error", resolved:[]};
+    }
+    sideOkNote("reflect");
     const map = {"さきのこと":"saki","二人のこと":"futari","続きのある話":"tsuzuki"};
     const found = [];
     const re = /【(さきのこと|二人のこと|続きのある話)】([\s\S]*?)(?=【(?:さきのこと|二人のこと|続きのある話|解決した話題)】|$)/g;
@@ -3702,6 +3718,19 @@ function renderHome(){
     line.addEventListener("click", ()=>{ closeHome(); openSettings(); });
     box.appendChild(line);
   }
+  // 📣 2026-12-04: 記録係が何回もつづけてうまくいかないときだけ、ホームにも出す(タップでその画面へ)
+  try{
+    const all = sideFailLoad();
+    const open = { memo: openMemopad, synopsis: openSynopsis, day: openAyumi, week: openAyumi };
+    ["memo","synopsis","day","week"].forEach(k=>{
+      const s = all[k];
+      if(!s || !(s.streak >= SIDE_HOME_STREAK)) return;
+      const line = el("div","home-line", "⚠️ " + (SIDE_KIND_NAME[k]||k) + "が" + s.streak + "回つづけてうまく書けていないよ(タップで見る)");
+      line.style.cursor = "pointer";
+      line.addEventListener("click", ()=>{ closeHome(); open[k](); });
+      box.appendChild(line);
+    });
+  }catch(e){}
 }
 /* 🚶 ドット絵の2人がのんびり歩く(見た目だけ・APIもデータも使わない完全無料のお楽しみ) */
 const PX_WALK = {
@@ -4496,15 +4525,18 @@ async function refineAyumiDay(de, dateStr, synText, sinceTs){
     // ✂️ max_tokens: 2048だと長く書いた日に夜の部分が切れていたので、保険として2倍に(ふだんは1000字ほどで終わるので料金はほぼ変わらない)
     // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Haiku 4.5なら今までとまったく同じ中身
     const data = await sideCall({ model, max_tokens:4096, system:sys, content:usr, effort:"low" });
-    if(data.error) return;
+    // 🛡️ 2026-12-04 見張り番: 変な返事(断り文など)のときは、今の日ページ(あらすじ版)をそのまま残す
+    const problem = sideReplyProblem(data, "day");
+    if(problem){ sideFailNote("day", problem, (data && data._fellBackFrom) ? data._fellBackFrom + "→" + data.model : model); return; }
     let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
     out = cleanRecordText(out);
     if(data.stop_reason === "max_tokens") out = cutToLastSentence(out);
-    if(out.length < 80) return;   // 短すぎる=うまく書けなかった → あらすじのまま
+    if(out.length < 80){ sideFailNote("day", "短すぎた", model); return; }   // 短すぎる=うまく書けなかった → あらすじのまま
     const ent = (ayumi.entries||[]).find(x=> x.id===de.id);
     if(!ent || ent.edited) return;   // 書き直しているあいだに、さきが✏️で直していたら、さきの文章を優先して上書きしない
     ent.text = out; ent.refined = Date.now();
     saveAyumi();
+    sideOkNote("day");
     await ragAyStore(ent);   // 検索用の棚としおりも、新しい文章で作り直す(同じidで上書き)
     try{ if($("ayumi") && $("ayumi").classList.contains("open")){ renderAyumiList(); renderAyumiBound(); } }catch(e){}
   }catch(e){ /* 失敗しても、あらすじ版の記録がそのまま残る */ }
@@ -4546,11 +4578,15 @@ async function generateSynopsis(holdLast){
     // ✂️ max_tokens: 1024だと会話の多い日に文の途中で切れていた(1日の記録71件中15件)ので2048に
     // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Haiku 4.5なら今までとまったく同じ中身
     const data = await sideCall({ model, max_tokens:2048, system:sys, content:usr, effort:"low" });
-    if(!data.error){
+    // 🛡️ 2026-12-04 見張り番: あらすじは毎回まるごと書き直すので、変な返事(断り文など)で上書きすると今日のあらすじが消えてしまう。
+    //    問題があるときは、今のあらすじをそのまま残し、「ここまで読んだ」も進めない(次の回にもう一度読む)
+    const problem = sideReplyProblem(data, "synopsis");
+    if(problem) sideFailNote("synopsis", problem, (data && data._fellBackFrom) ? data._fellBackFrom + "→" + data.model : model);
+    if(!problem){
       let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
       out = cleanRecordText(out);
       if(data.stop_reason === "max_tokens") out = cutToLastSentence(out);   // ✂️ 上限で切れても、最後の「。」までで終わらせる
-      if(out){ synopsis.text = out; if(lastTs) synopsis.upTs = lastTs; saveSynopsis(); if($("synopsis") && $("synopsis").classList.contains("open")) renderSynopsis(); }
+      if(out){ synopsis.text = out; if(lastTs) synopsis.upTs = lastTs; saveSynopsis(); sideOkNote("synopsis"); if($("synopsis") && $("synopsis").classList.contains("open")) renderSynopsis(); }
     }
   }catch(e){ /* 失敗してもチャットは止めない */ }
   synopsisBusy = false;
@@ -4628,7 +4664,10 @@ async function generateMemopad(carry, holdLast){
     // ✂️ max_tokens: 512だと、たくさん話した回にメモが途中で切れていた(「02:17 02」のような切れはしが保存されていた)ので3倍に
     // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Haiku 4.5なら今までとまったく同じ中身。Haiku 5.5なら「考えるのは少なめ」＋上限に余裕＋断られたら4.5でやり直す
     const data = await sideCall({ model, max_tokens:1536, system:sys, content:usr, effort:"low" });
-    if(!data.error){
+    // 🛡️ 2026-12-04 見張り番: 断られた・空っぽ・断り文・メモの形じゃない ときは、何も保存せず「ここまで読んだ」も進めない(次の回にもう一度読む)
+    const problem = sideReplyProblem(data, "memo");
+    if(problem) sideFailNote("memo", problem, (data && data._fellBackFrom) ? data._fellBackFrom + "→" + data.model : model);
+    if(!problem){
       let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
       out = out.trim();
       const cutOff = (data.stop_reason === "max_tokens");   // ✂️ それでも上限で切れた=最後の行は書きかけ
@@ -4652,6 +4691,7 @@ async function generateMemopad(carry, holdLast){
           const t = line.replace(/^[・\-\*・•\s]+/,"").trim();
           if(t && t!=="なし"){
             if(/^【済】/.test(t.replace(/^\d{1,2}:\d{2}\s*/,""))) return;   // ✅ 2026-11-24: 番号のない「【済】」だけの行(「23:53 【済】」など)はメモにしない
+            if(looksLikeRefusal(t.replace(/^\d{1,2}:\d{2}\s*/,""))) return;   // 🛡️ 2026-12-04: メモにまぎれた断りの1行(「申し訳ありませんが…できません」)は保存しない
             const withTime = /^\d{1,2}:\d{2}/.test(t) ? t : (hhmm + " " + t);   // 先頭に記録時刻(HH:MM)。既に時刻付きならそのまま
             if(withTime.replace(/^\d{1,2}:\d{2}\s*/,"").length < 3) return;   // 「02:17 02」のような中身のない切れはしは保存しない
             memopadAdd(today, withTime);   // memopadAdd側でも重複は弾く(二重ガード)
@@ -4659,6 +4699,7 @@ async function generateMemopad(carry, holdLast){
         });
       }
       if(lastTs){ memopad.upTs = Math.max(memopad.upTs||0, lastTs); saveMemopad(); }   // 成功したときだけ「ここまで読んだ」を進める(失敗時は次回また読む)。後ろには戻さない
+      sideOkNote("memo");
       ok = true;
     }
   }catch(e){ /* 失敗してもチャットは止めない */ }
@@ -4694,11 +4735,14 @@ function maybeCatchupSynopsis(){
 }
 // 「ふたりのあゆみ」圧縮: 日ごとの記録7日ぶん→週まとめ1つ(Haiku・週1回だけ動く)
 let ayumiBusy = false;
+const AYUMI_WEEK_RETRY_MS = 6*60*60*1000;   // 🛡️ 週まとめがうまくいかなかったとき、次にためすまで待つ時間(6時間)
 async function compressAyumi(){
   if(ayumiBusy || !settings.key) return;
   const days = (ayumi.entries||[]).filter(e=>e.kind==="day");
   if(days.length < 7) return;
   if(days.slice(0,7).some(e=> ayRefining.has(e.id))) return;   // 📖 1日の記録を書き直している最中は綴じない(次の返事のときにまた試す)
+  // 🛡️ 2026-12-04: 前回うまくいかなかったときは、6時間あけてからもう一度ためす(返事のたびに何度も頼んで料金がかさまないように)
+  { const wf = sideFailLoad().week; if(wf && wf.streak > 0 && wf.lastFail && Date.now() - wf.lastFail.ts < AYUMI_WEEK_RETRY_MS) return; }
   ayumiBusy = true;
   try{
     const batch = days.slice(0,7);
@@ -4709,11 +4753,16 @@ async function compressAyumi(){
     // ✂️ max_tokens: 1024だと途中で切れていた(12週中3週)ので2048に
     // 🆕 2026-11-24: 脇役の入口(sideCall)を通す。Haiku 4.5なら今までとまったく同じ中身
     const data = await sideCall({ model, max_tokens:2048, system:sys, content:"【1週間の記録】\n"+src+"\n\n週の要約:", effort:"low" });
-    if(!data.error){
+    // 🛡️ 2026-12-04 見張り番: 変な返事(断り文など)のときは綴じない(7日ぶんの日ページはそのまま)。6時間あけて、もう一度ためす
+    const problem = sideReplyProblem(data, "week");
+    if(problem) sideFailNote("week", problem, (data && data._fellBackFrom) ? data._fellBackFrom + "→" + data.model : model);
+    if(!problem){
       let out=""; (data.content||[]).forEach(b=>{ if(b.type==="text") out += b.text||""; });
       out = cleanRecordText(out);
       if(data.stop_reason === "max_tokens") out = cutToLastSentence(out);   // それでも切れたら、最後の「。」まで
+      if(out.length < 30){ sideFailNote("week", "短すぎた", model); out = ""; }   // 🛡️ 短すぎる=うまく書けなかった → 綴じない(6時間あけて、もう一度)
       if(out){
+        sideOkNote("week");
         const idx = ayumi.entries.indexOf(batch[0]);
         const week = {id:uid(), kind:"week", label:batch[0].label+"〜"+batch[batch.length-1].label, text:out, ts:Date.now()};
         ayumi.entries = ayumi.entries.filter(e=> batch.indexOf(e) < 0);
@@ -4746,6 +4795,7 @@ function ayCard(e){
 }
 function renderAyumiList(){
   const box = $("ayumi-list"); if(!box) return; box.innerHTML="";
+  { const w = sideFailBanner(["day","week"]); if(w) box.appendChild(w); }   // 📣 日ページ・週まとめの係がうまくいかなかったときのお知らせ
   const es = (ayumi.entries||[]).slice().reverse();   // 新しい順に読む
   if(!es.length){
     box.appendChild(el("div","cal-empty","まだ記録はないよ。日付が変わると、その日のあらすじが最初のページとしてここに残るよ🌱"));
@@ -4843,6 +4893,7 @@ function memopadCleanOld(){
 }
 function renderMemopad(){
   const box = $("memopad-list"); if(!box) return; box.innerHTML="";
+  { const w = sideFailBanner(["memo"]); if(w) box.appendChild(w); }   // 📣 メモ係がうまくいかなかったときのお知らせ
   const secs = [[todaySynopStr(),"📝 今日のメモ"],[memopadYesterdayStr(),"🌙 昨日のメモ（翌日まで持ち越し）"]];
   let any = false;
   secs.forEach(pair=>{
@@ -4967,6 +5018,7 @@ function renderSynopsis(){
     meta.textContent = dstr + "（" + onoff + " ・ 今日 " + (synopsis.turns||0) + " 往復）";
   }
   const box = $("synopsis-body"); if(!box) return; box.innerHTML="";
+  { const w = sideFailBanner(["synopsis"]); if(w) box.appendChild(w); }   // 📣 あらすじ係がうまくいかなかったときのお知らせ
   const txt = (synopsis.text||"").trim();
   if(!txt){
     box.appendChild(el("div","cal-empty","まだ今日のあらすじはないよ。少し律くんと話すと自動でできるよ。上のボタンで今すぐ作ることもできる📝"));
@@ -6013,6 +6065,79 @@ async function sideCall(opt){
     return again;
   }
   return data;
+}
+/* 🛡️ 2026-12-04 記録係の「見張り番」。記録係が持ってきた返事を、保存する前にチェックする。
+   他の人のアプリで、記録係が断りの文章を返し、それで今までの記録が上書きされて消えた話があった。
+   律くんアプリでも、文章で断られると「断り文がメモになる」「あらすじが断り文で上書きされる」おそれがあったので、
+   変な返事は保存せず、今のデータをそのまま残す。うまくいかなかったことは記録しておく(お知らせはA-4で表示)。 */
+// 書き出しが「申し訳ありませんが…できません」「I can't…」のような断りの文章か。
+// 書き出し(最初の120字)だけを見る=メモや記録の途中に出てくる、ふつうの「申し訳ない」はまちがえて捨てない
+function looksLikeRefusal(text){
+  const head = String(text||"").replace(/^[\s・\-\*•]+/, "").slice(0, 120);
+  // 書き出しは「申し訳ありませんが」「すみません、」のような断りの言い方だけ(「申し訳なさそうに」「すみませんと言って」は対象外)
+  return /^(申し訳(あり|ござい)ません(が|。|、)|すみません(が|。|、)|ごめんなさい(が|。|、)|恐れ入りますが|残念ながら|I'?m sorry|Sorry|I can(no|['’])?t|I cannot|I am (not able|unable)|I'?m (not able|unable)|Unfortunately)/i.test(head)
+      && /(でき(ません|かねます)|お手伝い(でき|すること|いたしかね|は(でき|いたしかね))|お応え(でき|いたしかね)|対応(でき|いたしかね)|控えさせて|書くことは(でき|いたしかね)|can['’]?t|cannot|unable|not able|won['’]?t)/i.test(head);
+}
+// 返事に問題があれば、その理由(ことば)を返す。問題が無ければ ""。kind="memo"のときはメモの形かも見る
+function sideReplyProblem(data, kind){
+  if(!data || typeof data !== "object") return "返事が届かなかった";
+  if(data.error) return "エラー(" + (data.error.type || data.error.message || "不明") + ")";
+  if(data.stop_reason === "refusal") return "断られた";
+  let text = ""; (data.content||[]).forEach(b=>{ if(b.type==="text") text += b.text||""; });
+  text = text.trim();
+  if(!text) return "空っぽだった";
+  if(looksLikeRefusal(text)) return "断りの文章だった";
+  if(kind === "memo"){
+    // メモは「・HH:MM 本文」の形。時刻で始まる行が1つも無く、「なし」でも【済】でもないなら、メモではない何か
+    if(text !== "なし" && !/(^|\n)[ \t・\-\*•]*\d{1,2}:\d{2}/.test(text) && text.indexOf("【済】") < 0) return "メモの形じゃなかった";
+  }
+  return "";
+}
+// うまくいかなかった/うまくいった を係ごとに覚えておく(localStorageの ritsu-sidefail。小さいのでバックアップに入っても平気)
+//   { memo:{lastOk, lastFail:{ts,reason,model}, streak}, synopsis:{…}, … }  streak=続けて失敗した回数
+function sideFailLoad(){ try{ return JSON.parse(store.get("ritsu-sidefail")||"{}") || {}; }catch(e){ return {}; } }
+function sideFailNote(kind, reason, model){
+  const all = sideFailLoad(); const s = all[kind] || {};
+  s.lastFail = { ts: Date.now(), reason: String(reason||""), model: String(model||"") };
+  s.streak = (s.streak||0) + 1;
+  all[kind] = s; store.set("ritsu-sidefail", JSON.stringify(all));
+  try{ console.warn("[見張り番] " + kind + " を保存しなかったよ: " + reason); }catch(e){}
+}
+/* 📣 2026-12-04 A-4: 「うまくいかなかったよ」のお知らせ。記録だけだと、さきには見えなかった(静かに失敗する)。
+   その係が最後に失敗したまま(streak>0)なら、メモ帳・あらすじ・あゆみの画面の上に出す。1回でもうまくいけば消える。 */
+const SIDE_KIND_NAME = { memo:"メモ係", synopsis:"あらすじ係", day:"1日の記録(日ページ)の係", week:"週まとめの係", reflect:"省察" };
+const SIDE_KIND_KEEP = {
+  memo:     "次の回にもう一度読むよ。今あるメモはそのままだよ。",
+  synopsis: "今のあらすじはそのままだよ。次の回にもう一度読むよ。",
+  day:      "日ページは、あらすじ版のままだよ。",
+  week:     "日ページはそのままで、6時間たったらもう一度ためすよ。"
+};
+const SIDE_HOME_STREAK = 3;   // この回数つづけて失敗したら、ホームにも出す
+function sideFailBanner(kinds){
+  const all = sideFailLoad();
+  const lines = []; let maxStreak = 0;
+  kinds.forEach(k=>{
+    const s = all[k];
+    if(!s || !(s.streak > 0) || !s.lastFail) return;
+    const d = jstDate(s.lastFail.ts);
+    const when = (d.getMonth()+1) + "/" + d.getDate() + " " + d.getHours() + ":" + String(d.getMinutes()).padStart(2,"0");
+    lines.push("⚠️ " + when + " " + (SIDE_KIND_NAME[k]||k) + "がうまく書けなかったよ（理由: " + s.lastFail.reason + "）。" + (SIDE_KIND_KEEP[k]||"")
+      + (s.streak >= 2 ? "（" + s.streak + "回つづけて）" : ""));
+    maxStreak = Math.max(maxStreak, s.streak);
+  });
+  if(!lines.length) return null;
+  const tail = maxStreak >= 2
+    ? "何回もつづくときは、設定の「あらすじに使うモデル」を見てみてね。"
+    : "1回だけなら、通信の調子などで起きることもあるので、気にしなくて大丈夫だよ。";
+  const b = el("div", "side-warn", lines.join("\n") + "\n" + tail);
+  b.style.cssText = "white-space:pre-wrap;font-size:13px;line-height:1.6;padding:10px 12px;margin:0 0 10px;border-radius:12px;background:rgba(255,170,60,.14);border:1px solid rgba(255,170,60,.45)";
+  return b;
+}
+function sideOkNote(kind){
+  const all = sideFailLoad(); const s = all[kind] || {};
+  if(s.streak === 0 && s.lastOk && Date.now() - s.lastOk < 60000) return;   // 続けて成功しているときは、毎回書かなくてよい
+  s.lastOk = Date.now(); s.streak = 0;
+  all[kind] = s; store.set("ritsu-sidefail", JSON.stringify(all));
 }
 const MEMCATS = [["profile","プロフィール"],["likes","好み"],["knowledge","知識"],["other","その他"]];
 function memPinnedEff(c){ return !!c.pinned || !(c.embedding && c.embedding.vec); }  // 📌固定 or ベクトル無し(RAGに載せられない)は「常時注入」あつかい=忘れ防止
