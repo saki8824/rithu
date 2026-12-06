@@ -3573,10 +3573,35 @@ function notifyAutoResolved(list){
   alert("✅ 会話の中で終わった様子だったから、この話題を解決済みにしたよ:\n"+names+"\n\nまだ終わってなかったら、省察ノートの「↩️未解決に戻す」でいつでも戻せるよ");
 }
 // 指定した過去日の会話を、大倉庫の全スレッドから集める(その日のメッセージだけ・時系列)
+/* 🐢 2026-12-07: 「最近話したチャットだけ」を大倉庫から読む。
+   前はホームを開くたび(=アプリを開くたび)に、全チャット(150本以上・約800万字)を thAll() で読んでいて、開くときが重かった。
+   チャット一覧(threads)には「最後に話した日時」(updatedAt)があるので、sinceTs 以降に話したチャットだけを1本ずつ読む。
+   今開いているチャットは必ず入れる。※しまったチャット(アーカイブ)で話しても updatedAt は進まない作りなので、その場合は入らないことがある */
+async function thRecent(sinceTs){
+  const ids = new Set();
+  threads.forEach(t=>{ if(t && t.id && (t.updatedAt||0) >= sinceTs) ids.add(t.id); });
+  if(currentId) ids.add(currentId);
+  const out = [];
+  for(const id of ids){
+    const o = await thLoad(id);
+    if(o) out.push(o);
+  }
+  // 今開いているチャットは、まだ倉庫に書きこまれていない最新の発言があるかもしれないので、手元のものを使う
+  const cur = out.find(o=> o.id === currentId);
+  if(cur && Array.isArray(history) && history.length >= (cur.history||[]).length) cur.history = history;
+  else if(!cur && currentId && Array.isArray(history) && history.length) out.push({id: currentId, history});
+  return out;
+}
+// "YYYY-MM-DD"(5時切り替えの日付) → その日の始まりより1日前の時刻(念のため、ゆとりを持たせる)
+function dayKeyLooseStartTs(dayKey){
+  const p = String(dayKey||"").split("-").map(Number);
+  if(p.length < 3 || !p[0]) return 0;
+  return Date.UTC(p[0], p[1]-1, p[2]) - 9*3600000 - 86400000;   // 日本時間のその日0時の、さらに1日前
+}
 async function messagesOfDay(dayKey){
   let msgs = [];
   try{
-    const all = await thAll();
+    const all = await thRecent(dayKeyLooseStartTs(dayKey));   // 🐢 その日以降に話したチャットだけ読む(前は全チャット)
     for(const t of all){ (t.history||[]).forEach(m=>{ if(m.ts && dayKeyOf(m.ts)===dayKey) msgs.push(m); }); }
   }catch(e){}
   msgs.sort((a,b)=>(a.ts||0)-(b.ts||0));
@@ -3592,7 +3617,7 @@ async function pendingReflectDays(){
   const convoDays = new Set();
   const cutoff = Date.now() - 8*86400000;
   try{
-    const all = await thAll();
+    const all = await thRecent(cutoff);   // 🐢 直近8日に話したチャットだけ読む(前はホームを開くたびに全チャットを読んでいた)
     for(const t of all){ (t.history||[]).forEach(m=>{ if(m.ts && m.ts>=cutoff) convoDays.add(dayKeyOf(m.ts)); }); }
   }catch(e){ return []; }
   const cand = [];
