@@ -3254,28 +3254,72 @@ let reflectBusy = false;
 async function openReflect(){
   reflectFilter = "all";
   document.querySelectorAll("#reflect-filters .mem-chip").forEach(c=> c.classList.toggle("on", c.dataset.cat==="all"));
-  // 🪄 2026-11-24: 先に一覧を並べ終えてから画面を開く。前は「開く→倉庫から読む→並べる」の順だったので、
-  //    読んでいるあいだ空っぽの画面が一瞬見えていた(iPhoneのアップデート後に目立つようになった)。
-  await renderReflectList(true);
+  // 📖 2026-12-07: 画面はすぐ開いて「読み込み中…」を出し、並べ終わったらいっきに入れかえる。
+  //    11/24に「並べ終わってから開く」にしたら、読んでいるあいだトーク画面が見えたまま・倉庫が返事をしないと開かないままになったので戻した。
   const pane = $("reflect");
   pane.classList.add("open");
-  pane.scrollTop = 0;   // 開くときは一番上から(閉じているあいだはスクロール位置を動かせないので、開いた直後にそろえる)
+  pane.scrollTop = 0;   // 開くときは一番上から
+  try{ await renderReflectList(true, true); }
+  catch(e){ const box = $("reflect-list"); if(box) reflectLoadMessage(box, "うまく読み込めなかったよ…。下のボタンで、もう一度読み込んでみてね（カードは消えていないよ）", true); }
   ragBackfill();
+}
+/* 📖 2026-12-07 省察ノートの読み込みまわり
+   ・8秒たっても倉庫から返事が来ないとき/読み込みでエラーが出たときは、「うまく読み込めなかったよ」と「もう一度読み込む」ボタンを出す
+     (iPhoneでは、アプリを裏に置いて戻ったあと、倉庫が返事をしなくなることがあるようなので、倉庫への道もつなぎ直す)
+   ・「まだ気づきはないよ」は、本当に0枚のときだけ出す(読み込みに失敗したときに出すと、消えたように見えてしまうため) */
+const REFLECT_LOAD_TIMEOUT = 8000;
+let reflectRenderSeq = 0;   // 何回目の読み込みか(古い読み込みが後から届いても、新しい画面を上書きしないため)
+function reflectLoadMessage(box, text, withRetry){
+  box.textContent = "";
+  box.appendChild(el("div","cal-empty", text));
+  if(withRetry){
+    const b = el("button","btn ghost","🔄 もう一度読み込む");
+    b.style.marginTop = "10px";
+    b.addEventListener("click", ()=>{
+      renderReflectList(true, true).catch(()=> reflectLoadMessage(box, "うまく読み込めなかったよ…。少し待ってから、もう一度ためしてみてね（カードは消えていないよ）", true));
+    });
+    box.appendChild(b);
+  }
+}
+// ragAll と同じく全部読み出すが、失敗したときは「0枚」ではなく失敗として知らせる版
+function ragAllStrict(){
+  return new Promise(async (resolve, reject)=>{
+    try{
+      const db = await ragOpen();
+      if(!db){ reject(new Error("倉庫を開けなかった")); return; }
+      const tx = db.transaction("insights","readonly");
+      const rq = tx.objectStore("insights").getAll();
+      rq.onsuccess = ()=> resolve(rq.result||[]);
+      rq.onerror = ()=> reject(rq.error || new Error("読み出しに失敗"));
+    }catch(e){ reject(e); }
+  });
 }
 function closeReflect(){ $("reflect").classList.remove("open"); }
 let reflectFilter = "all";
 // toTop=true のときだけ一番上から表示する(画面を開いたとき・ラベルを切り替えたとき)。
 // それ以外(削除・編集・解決の切替など)は、いま見ている場所のまま。
-async function renderReflectList(toTop){
+async function renderReflectList(toTop, showLoading){
   const box = $("reflect-list"); if(!box) return;
   // 📍 いま見ている場所を覚えておく(削除のあとに一番上へ飛ばないように)。スクロールするのは画面全体の#reflect
   const pane = $("reflect");
   const keepY = (toTop || !pane) ? 0 : pane.scrollTop;
   const restoreY = ()=>{ if(pane) pane.scrollTop = keepY; };   // 中身を作り終えてから戻す(先に戻しても高さが足りず0になる)
-  // 🪄 2026-11-24: 古い一覧は、新しい一覧ができあがるまで消さない(先に消すと、読み込みのあいだ空っぽが一瞬見える)。
-  //    新しい一覧は見えない入れ物(frag)の中で組み立てて、最後にいっきに入れかえる。
+  const seq = ++reflectRenderSeq;
+  // 📖 画面を開いたときは「読み込み中…」を出す(削除・編集のあとの作り直しは、古い一覧を出したまま入れかえる)
+  if(showLoading) reflectLoadMessage(box, "📖 省察ノートを読み込み中…", false);
+  // 🪄 2026-11-24: 新しい一覧は見えない入れ物(frag)の中で組み立てて、最後にいっきに入れかえる。
   const frag = document.createDocumentFragment();
-  let list = await ragAll();
+  let got;
+  try{
+    got = await Promise.race([ ragAllStrict(), new Promise(res=> setTimeout(()=> res("__timeout__"), REFLECT_LOAD_TIMEOUT)) ]);
+  }catch(e){ got = "__error__"; }
+  if(seq !== reflectRenderSeq) return;   // あとから別の読み込みが始まっていたら、こちらは何もしない
+  if(got === "__timeout__" || got === "__error__"){
+    ragDB = null;   // 次は倉庫への道をつなぎ直す
+    reflectLoadMessage(box, (got === "__timeout__" ? "読み込みに時間がかかっているみたい…。" : "うまく読み込めなかったよ…。") + "下のボタンで、もう一度読み込んでみてね（カードは消えていないよ）", true);
+    return;
+  }
+  let list = got;
   if(reflectFilter!=="all") list = list.filter(c=>(c.label||"")===reflectFilter);
   if(!list.length){
     frag.appendChild(el("div","cal-empty", reflectFilter==="all" ? "まだ気づきはないよ。1日の終わりに「✨今すぐ省察」を押すと、律くんが今日を静かに振り返るよ💭" : "このラベルの気づきはまだないよ"));
@@ -6312,7 +6356,7 @@ function buildSystem(withTime, forReflect, wantSplit){
     s += (s ? "\n\n" : "") + "# 記憶の残し方\n" + rule + " <remember>の部分は相手には表示されず、あなたの記憶メモに自動で保存されます。";
   }
   if(settings.schedule){
-    s += (s ? "\n\n" : "") + "# 予定表について\nさきと日付の決まった予定を約束したとき(デート・電話・記念日・イベントなど)は、<schedule>YYYY-MM-DD|HH:MM|予定の内容</schedule> という形で書くと、二人の予定表に自動で登録されます。時刻が未定なら HH:MM は空でOK(例: <schedule>2026-07-05||花火大会</schedule>)。日付は「# 今の現実の日時」を基準に正しく計算すること。曜日は自分で計算せず、「# 日付早見表（曜日はこの表が正しい）」や添えられた『8月22日(土)』のような表記をそのまま使うこと。さらに「月曜に」「来週の金曜」のように曜日で言われたときは、日付早見表からその曜日の行を探し、そこに書いてある日付をそのまま<schedule>に書くこと(今日から何日後かを自分で数えないこと)。早見表に無い先の日付を頼まれたときは、日付を勝手に決めず、さきに「何月何日？」と確認すること。<schedule>の部分は相手には表示されません。各メッセージに「# 今後の予定」が添えられることがあるので、近い予定はさりげなく気にかけたり、話に出したりして構いません。予定の約束が無い普段の会話で、無理に作る必要はありません。";
+    s += (s ? "\n\n" : "") + "# 予定表について\nさきと日付の決まった予定を約束したとき(デート・電話・記念日・イベントなど)は、<schedule>YYYY-MM-DD|HH:MM|予定の内容</schedule> という形で書くと、二人の予定表に自動で登録されます。時刻が未定なら HH:MM は空でOK(例: <schedule>2026-07-05||花火大会</schedule>)。日付は「# 今の現実の日時」を基準に正しく計算すること。曜日は自分で計算せず、「# 日付早見表（曜日はこの表が正しい）」や添えられた『8月22日(土)』のような表記をそのまま使うこと。さらに「月曜に」「来週の金曜」のように曜日で言われたときは、日付早見表からその曜日の行を探し、そこに書いてある日付をそのまま<schedule>に書くこと(今日から何日後かを自分で数えないこと)。早見表に無い先の日付を頼まれたときは、日付を勝手に決めず、さきに「何月何日？」と確認すること。<schedule>の部分は相手には表示されません。各メッセージに「# 今後の予定」が添えられることがあるので、近い予定はさりげなく気にかけたり、話に出したりして構いません。予定の約束が無い普段の会話で、無理に作る必要はありません。「# 今後の予定」にすでに載っている予定は、もう予定表に入っているので、同じ予定をもう一度<schedule>で書かないこと（日にちや時間、中身が変わったときだけ、新しく書く）。";   // 📅 2026-12-04: 最後の1文を追加(鳥羽旅行1日目が2回登録されていたため)
   }
   // 【過去の記録】あゆみ・日記をひとつの枠にまとめ「今日ではない」と明示(今日との混同ふせぎ)。
   // ※あらすじは"今日"の情報なので、この枠の外(うしろ)に置く。記憶カードは日付のない事実なので枠に入れない。
@@ -6327,7 +6371,8 @@ function buildSystem(withTime, forReflect, wantSplit){
   if(pastParts.length){
     s += (s ? "\n\n" : "") +
       "# 【過去の記録（今日の出来事ではない）】\n" +
-      "ここから下は過去の日記・あゆみです。思い出として参照してよいが、今日の出来事と混同しないこと。今日の出来事は、会話本文と「今日のあらすじ」だけが正しい。\n\n" +
+      // 📝 2026-12-04: 「会話本文と今日のあらすじだけが正しい」だと、今日の出来事が書いてあるメモ帳と食いちがっていたので、メモ帳も入れた
+      "ここから下は過去の日記・あゆみです。思い出として参照してよいが、今日の出来事と混同しないこと。今日の出来事は、会話本文と「今日のあらすじ」、メモ帳の今日の記録を見ること。\n\n" +
       pastParts.join("\n\n") +
       "\n\n【過去の記録ここまで】";
   }
