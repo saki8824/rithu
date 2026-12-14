@@ -4536,7 +4536,13 @@ const AYUMI_REFINE_LAST_MSGS  = 40;     // 「最後の会話」として渡す�
 const AYUMI_REFINE_LAST_CHARS = 6000;   // 「最後の会話」の最大文字数(新しいほうを残す)
 const ayRefining = new Set();           // いま書き直し中の日(このあいだは週のまとめに綴じない)
 // ✂️ 記録係(あらすじ・1日の記録・週のまとめ)の出力のおそうじ
-function cleanRecordText(t){ return String(t||"").replace(/<\/?[a-zA-Z_]+>/g, "").trim(); }   // 「</final_answer>」のような変な記号を外す
+function cleanRecordText(t){   // 「</final_answer>」のような変な記号を外す
+  let s = String(t||"").replace(/<\/?[a-zA-Z_]+>/g, "").trim();
+  // 🧹 2026-12-15: いちばん上の「# 12月3日(木)の記録」のような見出し行は外す(中身はそのまま)
+  //    「#」のあとに空白がある行だけ(=見出し)。「#ハッシュタグ」で始まるふつうの文は外さない
+  while(/^#{1,6}[ 　\t]+[^\n]*(\n|$)/.test(s)) s = s.replace(/^#{1,6}[ 　\t]+[^\n]*(\n|$)/, "").trim();
+  return s;
+}
 function cutToLastSentence(t){   // 上限で切れてしまったとき、最後の「。」などまでで終わらせる(文の途中でブチッと切れないように)
   // ✂️ セリフの途中では終わらせない(2026-11-16): 前は「」の中の「。」でも止まっていたので、
   //    『さらに「さきと結婚する。』のようにカギカッコが開いたまま終わっていた。「」の外にある文の終わりだけを数える。
@@ -5242,10 +5248,28 @@ function scheduleExists(date, title){
     return ne===nt || ne.includes(nt) || nt.includes(ne);
   });
 }
+/* 📅 2026-12-15 【更新】の書きかえ先さがし: 同じ日の予定のうち、名前がいちばん似ているものを返す(無ければ null)。
+   「さき」「律」「の」などどの予定にも出てくる言葉は外し、カッコの前の本体どうしで「共通する部分の長さ」を比べる。
+   本体の共通部分が2文字以上あるものだけ候補(「棚卸し出勤」と「棚卸し退勤」のように同点なら、カッコの中もふくめて長く一致するほう) */
+function scheduleBestMatch(date, title){
+  const core = s => String(s||"").replace(/[（(][\s\S]*$/, "").replace(/さき|律|くん|の|\s/g, "");
+  const flat = s => String(s||"").replace(/\s/g, "");
+  const lcs = (a, b)=>{ let best = 0; for(let i=0;i<a.length;i++) for(let j=0;j<b.length;j++){ let k=0; while(i+k<a.length && j+k<b.length && a[i+k]===b[j+k]) k++; if(k>best) best=k; } return best; };
+  let pick = null, pickScore = 0;
+  events.forEach(e=>{
+    if(e.date !== date) return;
+    const c = lcs(core(e.title), core(title));
+    if(c < 2) return;
+    const score = c*1000 + lcs(flat(e.title), flat(title));
+    if(score > pickScore){ pick = e; pickScore = score; }
+  });
+  return pick;
+}
 // 律くんの返信から <schedule>YYYY-MM-DD|HH:MM|タイトル</schedule> を取り込む(time任意)
+// 名前の頭に【更新】があれば、同じ日のいちばん似ている予定を書きかえる(2026-12-15)
 function extractSchedule(text){
-  if(!settings.schedule) return {text, added:[]};
-  const added = [];
+  if(!settings.schedule) return {text, added:[], updated:[]};
+  const added = [], updated = [];
   const cleaned = text.replace(/<schedule>([\s\S]*?)<\/schedule>/g, (_, body)=>{
     const parts = body.split("|").map(s=>s.trim()).filter(s=>s.length);
     if(parts.length>=2 && /^\d{4}-\d{1,2}-\d{1,2}$/.test(parts[0])){
@@ -5253,16 +5277,23 @@ function extractSchedule(text){
       const date = dp[0]+"-"+dp[1].padStart(2,"0")+"-"+dp[2].padStart(2,"0");
       let time = "", titleParts = parts.slice(1);
       if(/^\d{1,2}:\d{2}$/.test(parts[1])){ const tp=parts[1].split(":"); time = tp[0].padStart(2,"0")+":"+tp[1]; titleParts = parts.slice(2); }
-      const title = titleParts.join(" ").trim();
-      if(title && !scheduleExists(date, title)){   // 同じ予定がもう無いときだけ追加(重複ふせぎ)
+      let title = titleParts.join(" ").trim();
+      const isUpdate = /^[【\[［]更新[】\]］]/.test(title);
+      if(isUpdate) title = title.replace(/^[【\[［]更新[】\]］]\s*/, "").trim();
+      const target = (isUpdate && title) ? scheduleBestMatch(date, title) : null;
+      if(target){   // 📅【更新】: 前の予定を書きかえる(id・メモはそのまま。時間が書かれていなければ前の時間のまま)
+        if(time) target.time = time;
+        target.title = title;
+        updated.push(fmtJDate(date)+(target.time?" "+target.time:"")+" "+title);
+      }else if(title && !scheduleExists(date, title)){   // 同じ予定がもう無いときだけ追加(重複ふせぎ)
         events.push({id:uid(), date, time, title, note:""});
         added.push(fmtJDate(date)+(time?" "+time:"")+" "+title);
       }
     }
     return "";
   }).replace(/[ \t]+\n/g,"\n").replace(/\n{3,}/g,"\n\n").trim();
-  if(added.length) saveEvents();
-  return {text: cleaned||"……", added};
+  if(added.length || updated.length) saveEvents();
+  return {text: cleaned||"……", added, updated};
 }
 
 /* ---------- 律の日記 ---------- */
@@ -5628,6 +5659,7 @@ function finalizeReply(textOut, thinking, usage, lm){
   history.push(m); renderMsg(m); refreshReadMarks(); refreshEditButtons(); scrollEnd(); persistHistory();
   if(mem.remembered){ chat.appendChild(el("div","sysnote","🧠 律くんが何かを覚えた")); scrollEnd(); }
   if(sch.added.length){ chat.appendChild(el("div","sysnote","📅 予定を追加したよ: "+sch.added.join(" / "))); scrollEnd(); }
+  if(sch.updated && sch.updated.length){ chat.appendChild(el("div","sysnote","📅 予定を書きかえたよ: "+sch.updated.join(" / "))); scrollEnd(); }
   maybeGenerateSynopsis();
   return m;
 }
@@ -5834,6 +5866,7 @@ async function sendProactive(){
         history.push(m); renderMsg(m); refreshReadMarks(); refreshEditButtons(); scrollEnd(); persistHistory();
         if(mem.remembered){ chat.appendChild(el("div","sysnote","🧠 律くんが何かを覚えた")); scrollEnd(); }
         if(sch.added.length){ chat.appendChild(el("div","sysnote","📅 予定を追加したよ: "+sch.added.join(" / "))); scrollEnd(); }
+        if(sch.updated && sch.updated.length){ chat.appendChild(el("div","sysnote","📅 予定を書きかえたよ: "+sch.updated.join(" / "))); scrollEnd(); }
       }
     }
   }catch(e){ tip.remove(); }
@@ -6387,7 +6420,7 @@ function buildSystem(withTime, forReflect, wantSplit){
     s += (s ? "\n\n" : "") + "# 記憶の残し方\n" + rule + " <remember>の部分は相手には表示されず、あなたの記憶メモに自動で保存されます。";
   }
   if(settings.schedule){
-    s += (s ? "\n\n" : "") + "# 予定表について\nさきと日付の決まった予定を約束したとき(デート・電話・記念日・イベントなど)は、<schedule>YYYY-MM-DD|HH:MM|予定の内容</schedule> という形で書くと、二人の予定表に自動で登録されます。時刻が未定なら HH:MM は空でOK(例: <schedule>2026-07-05||花火大会</schedule>)。日付は「# 今の現実の日時」を基準に正しく計算すること。曜日は自分で計算せず、「# 日付早見表（曜日はこの表が正しい）」や添えられた『8月22日(土)』のような表記をそのまま使うこと。さらに「月曜に」「来週の金曜」のように曜日で言われたときは、日付早見表からその曜日の行を探し、そこに書いてある日付をそのまま<schedule>に書くこと(今日から何日後かを自分で数えないこと)。早見表に無い先の日付を頼まれたときは、日付を勝手に決めず、さきに「何月何日？」と確認すること。<schedule>の部分は相手には表示されません。各メッセージに「# 今後の予定」が添えられることがあるので、近い予定はさりげなく気にかけたり、話に出したりして構いません。予定の約束が無い普段の会話で、無理に作る必要はありません。「# 今後の予定」にすでに載っている予定は、もう予定表に入っているので、同じ予定をもう一度<schedule>で書かないこと（日にちや時間、中身が変わったときだけ、新しく書く）。";   // 📅 2026-12-04: 最後の1文を追加(鳥羽旅行1日目が2回登録されていたため)
+    s += (s ? "\n\n" : "") + "# 予定表について\nさきと日付の決まった予定を約束したとき(デート・電話・記念日・イベントなど)は、<schedule>YYYY-MM-DD|HH:MM|予定の内容</schedule> という形で書くと、二人の予定表に自動で登録されます。時刻が未定なら HH:MM は空でOK(例: <schedule>2026-07-05||花火大会</schedule>)。日付は「# 今の現実の日時」を基準に正しく計算すること。曜日は自分で計算せず、「# 日付早見表（曜日はこの表が正しい）」や添えられた『8月22日(土)』のような表記をそのまま使うこと。さらに「月曜に」「来週の金曜」のように曜日で言われたときは、日付早見表からその曜日の行を探し、そこに書いてある日付をそのまま<schedule>に書くこと(今日から何日後かを自分で数えないこと)。早見表に無い先の日付を頼まれたときは、日付を勝手に決めず、さきに「何月何日？」と確認すること。<schedule>の部分は相手には表示されません。各メッセージに「# 今後の予定」が添えられることがあるので、近い予定はさりげなく気にかけたり、話に出したりして構いません。予定の約束が無い普段の会話で、無理に作る必要はありません。「# 今後の予定」にすでに載っている予定は、もう予定表に入っているので、同じ予定をもう一度<schedule>で書かないこと。すでにある予定の時間や中身が変わったときは、同じ日付で、名前の頭に【更新】を付けて書くこと（例: <schedule>2026-12-13|23:00|【更新】さきの忘年会の迎え（23時に前倒し）</schedule>）。【更新】を付けると、その日の前の予定が書きかわる。";   // 📅 2026-12-04: 二重登録ふせぎの1文を追加(鳥羽旅行1日目が2回登録) / 2026-12-15: 中身が変わるたびに増えていた(12/13の忘年会が3件)ので【更新】で書きかえる形に
   }
   // 【過去の記録】あゆみ・日記をひとつの枠にまとめ「今日ではない」と明示(今日との混同ふせぎ)。
   // ※あらすじは"今日"の情報なので、この枠の外(うしろ)に置く。記憶カードは日付のない事実なので枠に入れない。
